@@ -17,9 +17,25 @@ class RetrievalMode(str, Enum):
     fts = "fts"
 
 
-# RRF 融合（常数 60），双路各取 top-k
-HYBRID_SQL = """
-WITH vec AS (
+# FTS 查询构造：用 jieba 分词（复用库侧 jiebacfg）取词元，OR 匹配。
+# 相比 plainto_tsquery 的整句 AND，问句虚词（"是怎么做的"）不再让全文路空手而归；
+# 单字词多为虚词（的/了/吗/里…），过滤掉以减少噪声命中。
+# 注意：须放在 CTE 里引用——括号包裹的表达式不能直接作 FROM 项。
+_FTS_QUERY_CTE = """q AS (
+    SELECT to_tsquery(
+        %(cfg)s::regconfig,
+        COALESCE((
+            SELECT string_agg(DISTINCT quote_literal(t.lexeme), ' | ')
+            FROM unnest(to_tsvector(%(cfg)s::regconfig, %(q)s)) AS t(lexeme)
+            WHERE length(t.lexeme) > 1
+        ), '')
+    ) AS query
+)"""
+
+# RRF 融合（常数 60），双路各取 top-k；similarity 供阈值过滤（fts 单路为 NULL）
+HYBRID_SQL = f"""
+WITH {_FTS_QUERY_CTE},
+vec AS (
     SELECT id, ROW_NUMBER() OVER (
         ORDER BY embedding <=> %(query_vec)s::vector
     ) AS rank
@@ -29,17 +45,17 @@ WITH vec AS (
 ),
 fts AS (
     SELECT id, ROW_NUMBER() OVER (
-        ORDER BY ts_rank(content_tsv, query) DESC
+        ORDER BY ts_rank(content_tsv, q.query) DESC
     ) AS rank
-    FROM chunks,
-         plainto_tsquery(%(cfg)s::regconfig, %(q)s) AS query
-    WHERE content_tsv @@ query
-    ORDER BY ts_rank(content_tsv, query) DESC
+    FROM chunks, q
+    WHERE content_tsv @@ q.query
+    ORDER BY ts_rank(content_tsv, q.query) DESC
     LIMIT %(k)s
 )
 SELECT c.id AS chunk_id, c.content, c.heading, d.file_path,
        d.kind, d.mime_type, d.referenced_by,
-       COALESCE(1.0 / (60 + v.rank), 0) + COALESCE(1.0 / (60 + f.rank), 0) AS score
+       COALESCE(1.0 / (60 + v.rank), 0) + COALESCE(1.0 / (60 + f.rank), 0) AS score,
+       1 - (c.embedding <=> %(query_vec)s::vector) AS similarity
 FROM vec v
 FULL JOIN fts f USING (id)
 JOIN chunks c ON c.id = COALESCE(v.id, f.id)
@@ -51,21 +67,23 @@ LIMIT %(k)s
 VECTOR_SQL = """
 SELECT c.id AS chunk_id, c.content, c.heading, d.file_path,
        d.kind, d.mime_type, d.referenced_by,
-       1 - (c.embedding <=> %(query_vec)s::vector) AS score
+       1 - (c.embedding <=> %(query_vec)s::vector) AS score,
+       1 - (c.embedding <=> %(query_vec)s::vector) AS similarity
 FROM chunks c
 JOIN documents d ON d.id = c.document_id
 ORDER BY c.embedding <=> %(query_vec)s::vector
 LIMIT %(k)s
 """
 
-FTS_SQL = """
+FTS_SQL = f"""
+WITH {_FTS_QUERY_CTE}
 SELECT c.id AS chunk_id, c.content, c.heading, d.file_path,
        d.kind, d.mime_type, d.referenced_by,
-       ts_rank(c.content_tsv, query) AS score
+       ts_rank(c.content_tsv, q.query) AS score,
+       NULL::real AS similarity
 FROM chunks c
-JOIN documents d ON d.id = c.document_id,
-     plainto_tsquery(%(cfg)s::regconfig, %(q)s) AS query
-WHERE c.content_tsv @@ query
+JOIN documents d ON d.id = c.document_id, q
+WHERE c.content_tsv @@ q.query
 ORDER BY score DESC
 LIMIT %(k)s
 """
@@ -81,6 +99,7 @@ class SearchHit:
     kind: str = "note"  # 'note' | 'attachment'
     mime_type: str | None = None
     referenced_by: list[int] | None = None  # 引用该附件的笔记 document_id
+    similarity: float | None = None  # 1-cosine（fts 单路无此值）
 
 
 def hybrid_search(
@@ -114,6 +133,7 @@ def hybrid_search(
                     kind=r.get("kind") or "note",
                     mime_type=r.get("mime_type"),
                     referenced_by=list(r["referenced_by"]) if r.get("referenced_by") else None,
+                    similarity=r.get("similarity"),
                 )
                 for r in cur.fetchall()
             ]

@@ -52,7 +52,8 @@ TSV_CONFIG=jiebacfg
 ### 4. 初始化数据库
 
 ```sh
-uv run python scripts/migrate_001.py   # 建表 + pgvector 索引
+uv run python scripts/migrate_000.py   # 基础表 documents/chunks + HNSW 索引
+uv run python scripts/migrate_001.py   # 补列（幂等）
 uv run python scripts/migrate_002.py   # content_tsv 生成列 + GIN 索引（需先安装 pg_jieba）
 uv run python scripts/migrate_003.py   # 附件字段：kind / mime_type / referenced_by
 uv run python scripts/check_schema.py  # 校验 schema
@@ -67,6 +68,11 @@ uv run python scripts/check_schema.py  # 校验 schema
 ```sh
 uv run notefind sync
 ```
+
+> 每个文件独立事务提交，中断后重跑即可续传（已入库文件按 mtime 跳过）；
+> 同一时刻只允许一个同步（PostgreSQL advisory lock，CLI 与 Web 端互斥）。
+> 可选配置：`EMBED_BATCH_SIZE`（CPU 推理建议 32）、`EMBED_PAUSE_MS`（批间停顿，散热保护）、
+> `RELEVANCE_THRESHOLD`（相似度阈值过滤）、`RERANK_MODEL`（Qwen3-Reranker 本地重排，留空关闭）。
 
 ### 6. 提问
 

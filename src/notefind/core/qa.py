@@ -11,7 +11,18 @@ from langchain_openai import ChatOpenAI
 
 from .config import Settings
 from .embedding import embed_query, make_embedder
+from .rerank import rerank
 from .retriever import RetrievalMode, SearchHit, hybrid_search
+
+# embedder 客户端复用（每次请求重建会多一轮 TCP + 客户端初始化）
+_embedder_cache: dict[tuple[str, str, str], object] = {}
+
+
+def _get_embedder(settings: Settings):
+    key = (settings.embed_base_url, settings.embed_model, settings.embed_api_key)
+    if key not in _embedder_cache:
+        _embedder_cache[key] = make_embedder(*key)
+    return _embedder_cache[key]
 
 SYSTEM_PROMPT = """\
 你是一个本地笔记检索助手。请仅根据下面的参考资料回答用户问题。
@@ -49,17 +60,31 @@ def retrieve(
     question: str,
     mode: RetrievalMode = RetrievalMode.hybrid,
 ) -> list[SearchHit]:
-    embedder = make_embedder(
-        settings.embed_base_url, settings.embed_model, settings.embed_api_key
-    )
+    """检索：混合召回 → 相似度阈值过滤 →（可选）本地重排。"""
+    embedder = _get_embedder(settings)
     query_vec = embed_query(embedder, question)
-    return hybrid_search(
+    hits = hybrid_search(
         query_vec,
         question,
         k=settings.top_k,
         tsv_config=settings.tsv_config,
         mode=mode,
     )
+    if settings.relevance_threshold > 0:
+        # fts 单路无相似度（None），不过滤
+        hits = [
+            h for h in hits
+            if h.similarity is None or h.similarity >= settings.relevance_threshold
+        ]
+    if settings.rerank_model:
+        hits = rerank(
+            settings.embed_base_url,
+            settings.rerank_model,
+            question,
+            hits,
+            settings.rerank_top_n,
+        )
+    return hits
 
 
 def ask(

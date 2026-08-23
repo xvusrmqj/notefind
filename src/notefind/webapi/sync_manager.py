@@ -46,9 +46,9 @@ class SyncManager:
             )
             self.last_run = datetime.now(tz=timezone.utc)
             self.last_result = stats
-        except Exception:  # noqa: BLE001
+        except Exception as e:  # noqa: BLE001
             self.last_run = datetime.now(tz=timezone.utc)
-            self.last_result = SyncStats(errors=["同步任务异常中断"])
+            self.last_result = SyncStats(errors=[str(e) or "同步任务异常中断"])
         finally:
             self.running = False
             self.current = None

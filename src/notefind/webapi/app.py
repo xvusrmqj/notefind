@@ -67,7 +67,13 @@ def _citation(h: SearchHit) -> Citation:
         kind=h.kind,
         mime_type=h.mime_type,
         referenced_by=h.referenced_by,
+        similarity=h.similarity,
     )
+
+
+def _escape_like(q: str) -> str:
+    """转义 ILIKE 通配符，用户输入中的 %/_ 按字面匹配。"""
+    return q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
 # ── 同步管理 ──────────────────────────────────────────────
@@ -154,7 +160,7 @@ def list_documents(
             if q:
                 cur.execute(
                     "SELECT count(*) FROM documents WHERE file_path ILIKE %s",
-                    (f"%{q}%",),
+                    (f"%{_escape_like(q)}%",),
                 )
             else:
                 cur.execute("SELECT count(*) FROM documents")
@@ -167,7 +173,7 @@ def list_documents(
             params: list = []
             if q:
                 sql += " WHERE d.file_path ILIKE %s"
-                params.append(f"%{q}%")
+                params.append(f"%{_escape_like(q)}%")
             sql += " GROUP BY d.id ORDER BY d.mtime DESC NULLS LAST LIMIT %s OFFSET %s"
             params.extend([limit, offset])
             cur.execute(sql, params)

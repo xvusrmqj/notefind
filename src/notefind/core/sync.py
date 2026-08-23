@@ -18,6 +18,13 @@ from .embedding import embed_documents_batched, make_embedder
 from .parsers import ATTACH_MIME, extract_attachment, parse_file
 from .scanner import ScannedFile, find_attachments, scan_dir, sha256_of
 
+# 同步互斥锁 key（任意常量，所有 notefind 实例共用）
+ADVISORY_LOCK_KEY = 0x6E6F7465  # 'note'
+
+
+class SyncBusyError(RuntimeError):
+    """已有另一个同步在运行（advisory lock 被持有）。"""
+
 
 @dataclass
 class SyncStats:
@@ -49,17 +56,15 @@ def _load_db_state(conn: Connection) -> dict[str, dict]:
 def _insert_chunks(
     conn: Connection, document_id: int, chunks: list[Chunk], vectors: list[list[float]]
 ) -> None:
+    """COPY 批量写入（vector 列用文本格式 '[x,y,...]'，PG 侧解析）。"""
     with conn.cursor() as cur:
-        cur.executemany(
-            """
-            INSERT INTO chunks (document_id, chunk_index, heading, content, embedding)
-            VALUES (%s, %s, %s, %s, %s)
-            """,
-            [
-                (document_id, c.chunk_index, c.heading, c.content, v)
-                for c, v in zip(chunks, vectors)
-            ],
-        )
+        with cur.copy(
+            "COPY chunks (document_id, chunk_index, heading, content, embedding) "
+            "FROM STDIN"
+        ) as cp:
+            for c, v in zip(chunks, vectors):
+                vec = "[" + ",".join(repr(float(x)) for x in v) + "]"
+                cp.write_row((document_id, c.chunk_index, c.heading, c.content, vec))
 
 
 def _upsert_document(
@@ -141,110 +146,132 @@ def sync_all(settings: Settings, progress=None) -> SyncStats:
     pool = get_pool()
 
     with pool.connection() as conn:
-        db_state = _load_db_state(conn)
-
-        # 1. 扫描所有目录
-        scanned: list[ScannedFile] = []
-        for note_dir in settings.note_dirs:
-            scanned.extend(scan_dir(note_dir))
-
-        # 1.5 附件发现：解析笔记中的显式引用（![[x.pdf]] / [a](x.docx) / zim {{x.pdf}}）
-        attach_refs = find_attachments(scanned)
-        for apath in attach_refs:
-            p = Path(apath)
-            scanned.append(
-                ScannedFile(
-                    path=p, source_type="attachment", mtime=p.stat().st_mtime,
-                    kind="attachment",
-                )
-            )
-        stats.scanned = len(scanned)
-        disk_paths = {sf.file_path for sf in scanned}
-
-        # 2. 磁盘上已删除的文档 → 删除（cascade 清理 chunks）
-        for file_path, row in db_state.items():
-            if file_path not in disk_paths:
-                with conn.transaction():
-                    with conn.cursor() as cur:
-                        cur.execute("DELETE FROM documents WHERE id = %s", (row["id"],))
-                stats.deleted += 1
-
-        # 3. 逐文件增量处理
-        total = len(scanned)
-        for idx, sf in enumerate(scanned, 1):
-            row = db_state.get(sf.file_path)
-            action = "skip"
+        # 每文件一个独立事务：中断不回滚已完成文件，可断点续跑，进度实时可见。
+        # 先切 autocommit 再取锁（psycopg 在事务中不允许切换）
+        conn.autocommit = True
+        try:
+            # 跨进程互斥（CLI 与 Web 同时同步会互相等锁/唯一键冲突）；
+            # 会话级 advisory lock 随连接断开自动释放
+            locked = conn.execute(
+                "SELECT pg_try_advisory_lock(%s)", (ADVISORY_LOCK_KEY,)
+            ).fetchone()[0]
+            if not locked:
+                raise SyncBusyError("另一个 notefind 同步正在进行，本次已退出")
+            _sync_locked(conn, settings, embedder, stats, progress)
+        finally:
             try:
-                # mtime 预过滤：未变则跳过 hash 计算
-                if row is not None and row["mtime"] is not None:
-                    db_mtime = row["mtime"]
-                    if hasattr(db_mtime, "timestamp"):
-                        db_mtime = db_mtime.timestamp()
-                    if abs(db_mtime - sf.mtime) < 1e-6:
-                        stats.skipped += 1
-                        _report(progress, idx, total, sf, "skip")
-                        continue
-
-                content_hash = sha256_of(sf.path)
-                if row is not None and row["content_hash"] == content_hash:
-                    # hash 相同：仅刷新 mtime，不重建 chunks
-                    with conn.cursor() as cur:
-                        cur.execute(
-                            "UPDATE documents SET mtime = %s WHERE id = %s",
-                            (datetime.fromtimestamp(sf.mtime, tz=timezone.utc), row["id"]),
-                        )
-                    stats.skipped += 1
-                    _report(progress, idx, total, sf, "skip(hash)")
-                    continue
-
-                if sf.kind == "attachment":
-                    chunks = _attachment_chunks(sf)
-                else:
-                    parsed = parse_file(sf.path, sf.source_type)
-                    chunks = split_markdown(parsed.markdown)
-                if not chunks:
-                    # 空文档也记录，避免每次重扫
-                    _upsert_document(conn, sf, content_hash, [], [], row["id"] if row else None)
-                    stats.skipped += 1
-                    _report(progress, idx, total, sf, "empty")
-                    continue
-
-                vectors = embed_documents_batched(
-                    embedder,
-                    [c.content for c in chunks],
-                    settings.embed_batch_size,
-                    settings.embed_pause_ms,
-                )
-                _upsert_document(
-                    conn, sf, content_hash, chunks, vectors, row["id"] if row else None
-                )
-                if row is None:
-                    stats.added += 1
-                    action = "add"
-                else:
-                    stats.updated += 1
-                    action = "update"
-            except Exception as e:  # noqa: BLE001
-                stats.errors.append(f"{sf.file_path}: {e}")
-                action = "error"
+                conn.execute("SELECT pg_advisory_unlock(%s)", (ADVISORY_LOCK_KEY,))
             finally:
-                _report(progress, idx, total, sf, action)
+                conn.autocommit = False
+    return stats
 
-        # 4. 回填 referenced_by：附件 -> 引用它的笔记 document_id 列表
-        #    （全量重算，能正确处理笔记增删引用链的情况）
-        if attach_refs:
-            with conn.cursor() as cur:
-                cur.execute("SELECT id, file_path FROM documents WHERE kind = 'note'")
-                path_to_id = {row[1]: row[0] for row in cur.fetchall()}
-            for apath, note_paths in attach_refs.items():
-                ids = sorted(
-                    {path_to_id[str(p)] for p in note_paths if str(p) in path_to_id}
-                )
+
+def _sync_locked(
+    conn: Connection, settings: Settings, embedder, stats: SyncStats, progress
+) -> None:
+    db_state = _load_db_state(conn)
+
+    # 1. 扫描所有目录
+    scanned: list[ScannedFile] = []
+    for note_dir in settings.note_dirs:
+        scanned.extend(scan_dir(note_dir))
+
+    # 1.5 附件发现：解析笔记中的显式引用（![[x.pdf]] / [a](x.docx) / zim {{x.pdf}}）
+    attach_refs = find_attachments(scanned)
+    for apath in attach_refs:
+        p = Path(apath)
+        scanned.append(
+            ScannedFile(
+                path=p, source_type="attachment", mtime=p.stat().st_mtime,
+                kind="attachment",
+            )
+        )
+    stats.scanned = len(scanned)
+    disk_paths = {sf.file_path for sf in scanned}
+
+    # 2. 磁盘上已删除的文档 → 删除（cascade 清理 chunks）
+    for file_path, row in db_state.items():
+        if file_path not in disk_paths:
+            with conn.transaction():
+                with conn.cursor() as cur:
+                    cur.execute("DELETE FROM documents WHERE id = %s", (row["id"],))
+            stats.deleted += 1
+
+    # 3. 逐文件增量处理
+    total = len(scanned)
+    for idx, sf in enumerate(scanned, 1):
+        row = db_state.get(sf.file_path)
+        action = "skip"
+        try:
+            # mtime 预过滤：未变则跳过 hash 计算
+            if row is not None and row["mtime"] is not None:
+                db_mtime = row["mtime"]
+                if hasattr(db_mtime, "timestamp"):
+                    db_mtime = db_mtime.timestamp()
+                if abs(db_mtime - sf.mtime) < 1e-6:
+                    stats.skipped += 1
+                    continue
+
+            content_hash = sha256_of(sf.path)
+            if row is not None and row["content_hash"] == content_hash:
+                # hash 相同：仅刷新 mtime，不重建 chunks
                 with conn.cursor() as cur:
                     cur.execute(
-                        "UPDATE documents SET referenced_by = %s WHERE file_path = %s",
-                        (ids, apath),
+                        "UPDATE documents SET mtime = %s WHERE id = %s",
+                        (datetime.fromtimestamp(sf.mtime, tz=timezone.utc), row["id"]),
                     )
+                stats.skipped += 1
+                _report(progress, idx, total, sf, "skip(hash)")
+                continue
+
+            if sf.kind == "attachment":
+                chunks = _attachment_chunks(sf)
+            else:
+                parsed = parse_file(sf.path, sf.source_type)
+                chunks = split_markdown(parsed.markdown)
+            if not chunks:
+                # 空文档也记录，避免每次重扫
+                _upsert_document(conn, sf, content_hash, [], [], row["id"] if row else None)
+                stats.skipped += 1
+                _report(progress, idx, total, sf, "empty")
+                continue
+
+            vectors = embed_documents_batched(
+                embedder,
+                [c.content for c in chunks],
+                settings.embed_batch_size,
+                settings.embed_pause_ms,
+            )
+            _upsert_document(
+                conn, sf, content_hash, chunks, vectors, row["id"] if row else None
+            )
+            if row is None:
+                stats.added += 1
+                action = "add"
+            else:
+                stats.updated += 1
+                action = "update"
+        except Exception as e:  # noqa: BLE001
+            stats.errors.append(f"{sf.file_path}: {e}")
+            action = "error"
+        finally:
+            _report(progress, idx, total, sf, action)
+
+    # 4. 回填 referenced_by：附件 -> 引用它的笔记 document_id 列表
+    #    （全量重算，能正确处理笔记增删引用链的情况）
+    if attach_refs:
+        with conn.cursor() as cur:
+            cur.execute("SELECT id, file_path FROM documents WHERE kind = 'note'")
+            path_to_id = {row[1]: row[0] for row in cur.fetchall()}
+        for apath, note_paths in attach_refs.items():
+            ids = sorted(
+                {path_to_id[str(p)] for p in note_paths if str(p) in path_to_id}
+            )
+            with conn.cursor() as cur:
+                cur.execute(
+                    "UPDATE documents SET referenced_by = %s WHERE file_path = %s",
+                    (ids, apath),
+                )
 
     return stats
 

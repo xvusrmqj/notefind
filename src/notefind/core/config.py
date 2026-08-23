@@ -7,6 +7,11 @@ from pathlib import Path
 from pydantic import BaseModel, Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+# .env 锚定到项目根（src/notefind/core/config.py 向上 3 级），
+# 避免从其它目录启动时静默回退默认配置
+_PROJECT_ROOT = Path(__file__).resolve().parents[3]
+_ENV_FILE = _PROJECT_ROOT / ".env"
+
 
 class NoteDir(BaseModel):
     """一个笔记目录：source_type + 路径。"""
@@ -27,7 +32,7 @@ class NoteDir(BaseModel):
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
-        env_file=".env",
+        env_file=str(_ENV_FILE),
         env_file_encoding="utf-8",
         extra="ignore",
     )
@@ -44,6 +49,12 @@ class Settings(BaseSettings):
 
     note_dirs_raw: str = Field(default="", alias="NOTE_DIRS")
     top_k: int = 10
+    # 相似度阈值（1-cosine）：过滤向量噪声块，0 表示不过滤；fts 单路无相似度不受影响
+    relevance_threshold: float = Field(default=0.0, ge=0.0, le=1.0)
+    # 本地重排模型（Ollama 运行的 Qwen3-Reranker），留空关闭重排
+    rerank_model: str = ""
+    # 重排后保留的条数
+    rerank_top_n: int = Field(default=5, ge=1, le=50)
     # 全文检索分词配置，须与 migrate_002.py 使用的一致（pg_jieba 的配置名为 jiebacfg）
     tsv_config: str = Field(default="jiebacfg", alias="TSV_CONFIG")
     # CPU 推理建议小 batch（8 左右）+ 批间停顿，避免持续满载

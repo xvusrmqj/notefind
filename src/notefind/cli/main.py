@@ -17,12 +17,16 @@ def sync() -> None:
     settings = load_settings()
     init_pool(settings.database_url)
     try:
-        from ..core.sync import sync_all
+        from ..core.sync import SyncBusyError, sync_all
 
         def _progress(idx: int, total: int, sf, action: str) -> None:
             typer.echo(f"[{idx}/{total}] {action:10s} {sf.file_path}")
 
-        stats = sync_all(settings, progress=_progress)
+        try:
+            stats = sync_all(settings, progress=_progress)
+        except SyncBusyError as e:
+            typer.secho(str(e), fg=typer.colors.YELLOW)
+            raise typer.Exit(code=1) from None
         typer.echo(stats.summary())
         for err in stats.errors:
             typer.secho(f"  错误: {err}", fg=typer.colors.RED)

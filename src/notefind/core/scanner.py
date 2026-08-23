@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -49,6 +50,7 @@ def scan_dir(note_dir: NoteDir) -> list[ScannedFile]:
     exts = EXTENSIONS.get(note_dir.source_type, (".md",))
     files: list[ScannedFile] = []
     if not note_dir.path.is_dir():
+        print(f"警告: 笔记目录不存在，已跳过: {note_dir.path}", file=sys.stderr)
         return files
     for p in sorted(note_dir.path.rglob("*")):
         if not p.is_file():
