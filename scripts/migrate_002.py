@@ -14,7 +14,8 @@ DSN = os.environ.get(
     "DATABASE_URL", "postgresql://notefind:123456@localhost:5432/notefind"
 )
 
-TSV_CONFIG = "jiebacfg"
+# pg_jieba 提供的配置名为 jiebacfg；无 pg_jieba 的环境（如 Windows）可回退 simple
+TSV_CONFIG = os.environ.get("TSV_CONFIG", "jiebacfg")
 
 DDL = [
     # 全文检索生成列（jieba 分词）
@@ -34,14 +35,16 @@ DDL = [
 def main() -> None:
     conn = psycopg.connect(DSN)
     try:
-        # 校验 pg_jieba 已启用
-        cur = conn.execute(
-            "SELECT 1 FROM pg_extension WHERE extname = 'pg_jieba'"
-        )
-        if cur.fetchone() is None:
-            raise SystemExit(
-                "错误: pg_jieba 扩展未启用，请先安装（见 docs/2-hybrid-search.md）"
+        # 校验 pg_jieba 已启用（仅当使用 jiebacfg 时）
+        if TSV_CONFIG == "jiebacfg":
+            cur = conn.execute(
+                "SELECT 1 FROM pg_extension WHERE extname = 'pg_jieba'"
             )
+            if cur.fetchone() is None:
+                raise SystemExit(
+                    "错误: pg_jieba 扩展未启用，请先安装（见 docs/2-hybrid-search.md），"
+                    "或设置 TSV_CONFIG=simple 回退（中文分词质量下降）"
+                )
         # 校验分词配置存在
         cur = conn.execute(
             "SELECT 1 FROM pg_ts_config WHERE cfgname = %s", (TSV_CONFIG,)

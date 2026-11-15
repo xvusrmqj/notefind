@@ -31,8 +31,11 @@ cur = conn.execute(
 )
 assert cur.fetchone(), "缺少 GIN 索引 idx_chunks_content_tsv"
 
-cur = conn.execute("SELECT 1 FROM pg_extension WHERE extname='pg_jieba'")
-assert cur.fetchone(), "缺少 pg_jieba 扩展"
+# pg_jieba 仅在使用 jiebacfg 时要求（无 pg_jieba 的环境回退 simple）
+tsv_config = os.environ.get("TSV_CONFIG", "jiebacfg")
+if tsv_config == "jiebacfg":
+    cur = conn.execute("SELECT 1 FROM pg_extension WHERE extname='pg_jieba'")
+    assert cur.fetchone(), "缺少 pg_jieba 扩展"
 
 # 第四步：附件字段校验
 for col in ("kind", "mime_type", "referenced_by"):
@@ -42,4 +45,4 @@ for col in ("kind", "mime_type", "referenced_by"):
     )
     assert cur.fetchone(), f"缺少 documents.{col}（运行 scripts/migrate_003.py）"
 
-print("schema 校验通过：content_tsv + GIN 索引 + pg_jieba + 附件字段均就绪")
+print(f"schema 校验通过：content_tsv + GIN 索引 + 分词配置 {tsv_config} + 附件字段均就绪")

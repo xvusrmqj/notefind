@@ -18,3 +18,7 @@ venv/
 # 前端（web/）
 web/node_modules/
 web/dist/
+
+# 本地大模型（ModelScope 下载）与临时文件
+.models/
+.tmp/
