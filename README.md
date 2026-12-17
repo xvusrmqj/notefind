@@ -2,6 +2,14 @@
 
 使用 RAG 技术将本地笔记本（zim / obsidian / logseq / markdown）向量化存入 PostgreSQL (pgvector)，
 支持自然语言搜索与 LLM 问答，全程本地运行。
+## quick start
+
+### embedding
+- 启动（windows）: pg_ctl start
+- 启动ollama：ollama serve
+- 配置NOTE_DIRS变量(在.env文件中)
+- 运行 uv run notefind sync
+
 
 ## 使用说明
 
