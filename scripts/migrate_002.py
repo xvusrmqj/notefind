@@ -5,8 +5,8 @@
 """
 import os
 
-import psycopg
 from dotenv import load_dotenv
+from psycopg import connect, sql
 
 load_dotenv()
 
@@ -19,13 +19,13 @@ TSV_CONFIG = os.environ.get("TSV_CONFIG", "jiebacfg")
 
 DDL = [
     # 全文检索生成列（jieba 分词）
-    (
+    sql.SQL(
         "ALTER TABLE chunks ADD COLUMN IF NOT EXISTS content_tsv "
         "TSVECTOR GENERATED ALWAYS AS "
-        f"(to_tsvector('{TSV_CONFIG}', content)) STORED"
-    ),
+        "(to_tsvector({}, content)) STORED"
+    ).format(sql.Literal(TSV_CONFIG)),
     # GIN 索引
-    (
+    sql.SQL(
         "CREATE INDEX IF NOT EXISTS idx_chunks_content_tsv "
         "ON chunks USING gin (content_tsv)"
     ),
@@ -33,7 +33,7 @@ DDL = [
 
 
 def main() -> None:
-    conn = psycopg.connect(DSN)
+    conn = connect(DSN)
     try:
         # 校验 pg_jieba 已启用（仅当使用 jiebacfg 时）
         if TSV_CONFIG == "jiebacfg":

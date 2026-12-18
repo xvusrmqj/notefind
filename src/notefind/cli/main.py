@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Annotated
+
 import typer
 
 from ..core.config import load_settings
@@ -36,15 +38,17 @@ def sync() -> None:
 
 @app.command()
 def ask(
-    question: str = typer.Argument(..., help="自然语言问题"),
-    show_context: bool = typer.Option(
-        False, "--show-context", help="同时显示检索到的片段"
-    ),
-    retrieval: RetrievalMode = typer.Option(
-        RetrievalMode.hybrid.value,
-        "--retrieval",
-        help="检索模式: hybrid（RRF 融合）/ vector（纯向量）/ fts（纯全文）",
-    ),
+    question: Annotated[str, typer.Argument(help="自然语言问题")],
+    show_context: Annotated[
+        bool, typer.Option(help="同时显示检索到的片段")
+    ] = False,
+    retrieval: Annotated[
+        RetrievalMode,
+        typer.Option(
+            "--retrieval",
+            help="检索模式: hybrid（RRF 融合）/ vector（纯向量）/ fts（纯全文）",
+        ),
+    ] = RetrievalMode.hybrid,
 ) -> None:
     """混合检索 + LLM 回答。"""
     settings = load_settings()
@@ -72,8 +76,8 @@ def ask(
 
 @app.command()
 def serve(
-    host: str = typer.Option("127.0.0.1", help="监听地址（默认仅本机）"),
-    port: int = typer.Option(8000, help="监听端口"),
+    host: Annotated[str, typer.Option(help="监听地址（默认仅本机）")] = "127.0.0.1",
+    port: Annotated[int, typer.Option(help="监听端口")] = 8000,
 ) -> None:
     """启动 Web UI（FastAPI，前端构建产物自动托管）。"""
     import uvicorn

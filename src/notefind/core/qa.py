@@ -7,7 +7,8 @@ from collections.abc import Iterator
 from langchain_core.output_parsers import StrOutputParser
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.runnables import Runnable
-from langchain_openai import ChatOpenAI
+from langchain_openai import ChatOpenAI, OpenAIEmbeddings
+from pydantic import SecretStr
 
 from .config import Settings
 from .embedding import embed_query, make_embedder
@@ -15,10 +16,10 @@ from .rerank import rerank
 from .retriever import RetrievalMode, SearchHit, hybrid_search
 
 # embedder 客户端复用（每次请求重建会多一轮 TCP + 客户端初始化）
-_embedder_cache: dict[tuple[str, str, str], object] = {}
+_embedder_cache: dict[tuple[str, str, str], OpenAIEmbeddings] = {}
 
 
-def _get_embedder(settings: Settings):
+def _get_embedder(settings: Settings) -> OpenAIEmbeddings:
     key = (settings.embed_base_url, settings.embed_model, settings.embed_api_key)
     if key not in _embedder_cache:
         _embedder_cache[key] = make_embedder(*key)
@@ -46,7 +47,7 @@ def build_qa_chain(settings: Settings) -> Runnable:
     llm = ChatOpenAI(
         base_url=settings.llm_base_url,
         model=settings.llm_model,
-        api_key=settings.llm_api_key,
+        api_key=SecretStr(settings.llm_api_key),
         temperature=0.1,
     )
     prompt = ChatPromptTemplate.from_messages(

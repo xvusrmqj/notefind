@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import Enum
+from typing import LiteralString
 
 from pgvector.psycopg import register_vector
 from psycopg.rows import dict_row
@@ -21,7 +22,7 @@ class RetrievalMode(str, Enum):
 # 相比 plainto_tsquery 的整句 AND，问句虚词（"是怎么做的"）不再让全文路空手而归；
 # 单字词多为虚词（的/了/吗/里…），过滤掉以减少噪声命中。
 # 注意：须放在 CTE 里引用——括号包裹的表达式不能直接作 FROM 项。
-_FTS_QUERY_CTE = """q AS (
+_FTS_QUERY_CTE: LiteralString = """q AS (
     SELECT to_tsquery(
         %(cfg)s::regconfig,
         COALESCE((
@@ -33,7 +34,7 @@ _FTS_QUERY_CTE = """q AS (
 )"""
 
 # RRF 融合（常数 60），双路各取 top-k；similarity 供阈值过滤（fts 单路为 NULL）
-HYBRID_SQL = f"""
+HYBRID_SQL: LiteralString = f"""
 WITH {_FTS_QUERY_CTE},
 vec AS (
     SELECT id, ROW_NUMBER() OVER (
@@ -64,7 +65,7 @@ ORDER BY score DESC
 LIMIT %(k)s
 """
 
-VECTOR_SQL = """
+VECTOR_SQL: LiteralString = """
 SELECT c.id AS chunk_id, c.content, c.heading, d.file_path,
        d.kind, d.mime_type, d.referenced_by,
        1 - (c.embedding <=> %(query_vec)s::vector) AS score,
@@ -75,7 +76,7 @@ ORDER BY c.embedding <=> %(query_vec)s::vector
 LIMIT %(k)s
 """
 
-FTS_SQL = f"""
+FTS_SQL: LiteralString = f"""
 WITH {_FTS_QUERY_CTE}
 SELECT c.id AS chunk_id, c.content, c.heading, d.file_path,
        d.kind, d.mime_type, d.referenced_by,
@@ -113,16 +114,17 @@ def hybrid_search(
     params: dict = {"k": k, "cfg": tsv_config, "q": query_text}
     if mode is not RetrievalMode.fts:
         params["query_vec"] = query_vec
-    sql = {
-        RetrievalMode.hybrid: HYBRID_SQL,
-        RetrievalMode.vector: VECTOR_SQL,
-        RetrievalMode.fts: FTS_SQL,
-    }[mode]
+    if mode is RetrievalMode.hybrid:
+        query = HYBRID_SQL
+    elif mode is RetrievalMode.vector:
+        query = VECTOR_SQL
+    else:
+        query = FTS_SQL
 
     with get_pool().connection() as conn:
         register_vector(conn)
         with conn.cursor(row_factory=dict_row) as cur:
-            cur.execute(sql, params)
+            cur.execute(query, params)
             return [
                 SearchHit(
                     chunk_id=r["chunk_id"],

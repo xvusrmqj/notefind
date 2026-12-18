@@ -13,7 +13,7 @@ from fastapi.staticfiles import StaticFiles
 
 from ..core.config import load_settings
 from ..core.db import close_pool, init_pool
-from ..core.qa import retrieve, ask_stream
+from ..core.qa import ask_stream, retrieve
 from ..core.retriever import RetrievalMode, SearchHit
 from .schemas import (
     AskRequest,
@@ -25,8 +25,8 @@ from .schemas import (
     SearchRequest,
     SearchResponse,
     SyncResult,
-    SyncStatus,
     SyncStats,
+    SyncStatus,
 )
 from .sync_manager import SyncManager
 
@@ -155,29 +155,31 @@ def list_documents(
 ) -> DocumentListResponse:
     from ..core.db import get_pool
 
-    with get_pool().connection() as conn:
-        with conn.cursor() as cur:
-            if q:
-                cur.execute(
-                    "SELECT count(*) FROM documents WHERE file_path ILIKE %s",
-                    (f"%{_escape_like(q)}%",),
-                )
-            else:
-                cur.execute("SELECT count(*) FROM documents")
-            total = cur.fetchone()[0]
-            sql = """
-            SELECT d.id, d.file_path, d.file_name, d.source_type, d.mtime,
-                   count(c.id) AS chunk_count
-            FROM documents d LEFT JOIN chunks c ON c.document_id = d.id
-            """
-            params: list = []
-            if q:
-                sql += " WHERE d.file_path ILIKE %s"
-                params.append(f"%{_escape_like(q)}%")
-            sql += " GROUP BY d.id ORDER BY d.mtime DESC NULLS LAST LIMIT %s OFFSET %s"
-            params.extend([limit, offset])
-            cur.execute(sql, params)
-            rows = cur.fetchall()
+    with get_pool().connection() as conn, conn.cursor() as cur:
+        if q:
+            cur.execute(
+                "SELECT count(*) FROM documents WHERE file_path ILIKE %s",
+                (f"%{_escape_like(q)}%",),
+            )
+        else:
+            cur.execute("SELECT count(*) FROM documents")
+        count_row = cur.fetchone()
+        if count_row is None:
+            raise RuntimeError("文档总数查询未返回结果")
+        total = count_row[0]
+        sql = """
+        SELECT d.id, d.file_path, d.file_name, d.source_type, d.mtime,
+               count(c.id) AS chunk_count
+        FROM documents d LEFT JOIN chunks c ON c.document_id = d.id
+        """
+        params: list = []
+        if q:
+            sql += " WHERE d.file_path ILIKE %s"
+            params.append(f"%{_escape_like(q)}%")
+        sql += " GROUP BY d.id ORDER BY d.mtime DESC NULLS LAST LIMIT %s OFFSET %s"
+        params.extend([limit, offset])
+        cur.execute(sql, params)
+        rows = cur.fetchall()
     return DocumentListResponse(
         total=total,
         items=[
@@ -198,25 +200,24 @@ def list_documents(
 def document_detail(doc_id: int) -> DocumentDetail:
     from ..core.db import get_pool
 
-    with get_pool().connection() as conn:
-        with conn.cursor() as cur:
-            cur.execute(
-                "SELECT id, file_path, file_name, source_type, mtime "
-                "FROM documents WHERE id = %s",
-                (doc_id,),
-            )
-            row = cur.fetchone()
-            if row is None:
-                raise HTTPException(status_code=404, detail="文档不存在")
-            cur.execute(
-                "SELECT id, chunk_index, heading, content FROM chunks "
-                "WHERE document_id = %s ORDER BY chunk_index",
-                (doc_id,),
-            )
-            chunks = [
-                ChunkItem(id=c[0], chunk_index=c[1], heading=c[2], content=c[3])
-                for c in cur.fetchall()
-            ]
+    with get_pool().connection() as conn, conn.cursor() as cur:
+        cur.execute(
+            "SELECT id, file_path, file_name, source_type, mtime "
+            "FROM documents WHERE id = %s",
+            (doc_id,),
+        )
+        row = cur.fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail="文档不存在")
+        cur.execute(
+            "SELECT id, content, heading, chunk_index "
+            "FROM chunks WHERE document_id = %s ORDER BY chunk_index",
+            (doc_id,),
+        )
+        chunks = [
+            ChunkItem(id=c[0], chunk_index=c[3], heading=c[2], content=c[1])
+            for c in cur.fetchall()
+        ]
     return DocumentDetail(
         id=row[0],
         file_path=row[1],
