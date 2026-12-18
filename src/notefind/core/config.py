@@ -20,7 +20,7 @@ class NoteDir(BaseModel):
     path: Path
 
     @classmethod
-    def parse(cls, raw: str) -> "NoteDir":
+    def parse(cls, raw: str) -> NoteDir:
         """格式: source_type:/abs/path"""
         source_type, _, path = raw.partition(":")
         source_type = source_type.strip().lower()

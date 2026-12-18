@@ -10,6 +10,7 @@ from __future__ import annotations
 import time
 
 from langchain_openai import OpenAIEmbeddings
+from pydantic import SecretStr
 
 # Qwen3-Embedding 指令格式：Instruct 描述任务，Query 为查询内容（大写 Q，必需）
 INSTRUCT = "Given a note search query, retrieve relevant note chunks that answer the query"
@@ -20,7 +21,7 @@ def make_embedder(base_url: str, model: str, api_key: str) -> OpenAIEmbeddings:
     return OpenAIEmbeddings(
         base_url=base_url,
         model=model,
-        api_key=api_key,
+        api_key=SecretStr(api_key),
         # qwen3-embedding 输出 1024 维
         dimensions=1024,
         check_embedding_ctx_length=False,

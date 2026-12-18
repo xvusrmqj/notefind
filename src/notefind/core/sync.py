@@ -3,9 +3,8 @@
 from __future__ import annotations
 
 import sys
-import time
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 from psycopg import Connection
@@ -57,14 +56,13 @@ def _insert_chunks(
     conn: Connection, document_id: int, chunks: list[Chunk], vectors: list[list[float]]
 ) -> None:
     """COPY 批量写入（vector 列用文本格式 '[x,y,...]'，PG 侧解析）。"""
-    with conn.cursor() as cur:
-        with cur.copy(
-            "COPY chunks (document_id, chunk_index, heading, content, embedding) "
-            "FROM STDIN"
-        ) as cp:
-            for c, v in zip(chunks, vectors):
-                vec = "[" + ",".join(repr(float(x)) for x in v) + "]"
-                cp.write_row((document_id, c.chunk_index, c.heading, c.content, vec))
+    with conn.cursor() as cur, cur.copy(
+        "COPY chunks (document_id, chunk_index, heading, content, embedding) "
+        "FROM STDIN"
+    ) as cp:
+        for c, v in zip(chunks, vectors):
+            vec = "[" + ",".join(repr(float(x)) for x in v) + "]"
+            cp.write_row((document_id, c.chunk_index, c.heading, c.content, vec))
 
 
 def _upsert_document(
@@ -77,7 +75,7 @@ def _upsert_document(
     referenced_by: list[int] | None = None,
 ) -> None:
     """单文档一个事务：新增或更新 document + chunks。"""
-    mtime = datetime.fromtimestamp(sf.mtime, tz=timezone.utc)
+    mtime = datetime.fromtimestamp(sf.mtime, tz=UTC)
     mime = ATTACH_MIME.get(sf.path.suffix.lower()) if sf.kind == "attachment" else None
     with conn.transaction():
         if existing_id is None:
@@ -95,8 +93,12 @@ def _upsert_document(
                         sf.kind, mime, referenced_by,
                     ),
                 )
-                existing_id = cur.fetchone()[0]
+                row = cur.fetchone()
+                if row is None:
+                    raise RuntimeError("INSERT INTO documents did not return an id")
+                document_id = row[0]
         else:
+            document_id = existing_id
             with conn.cursor() as cur:
                 cur.execute("DELETE FROM chunks WHERE document_id = %s", (existing_id,))
                 cur.execute(
@@ -111,7 +113,7 @@ def _upsert_document(
                         sf.kind, mime, referenced_by, existing_id,
                     ),
                 )
-        _insert_chunks(conn, existing_id, chunks, vectors)
+        _insert_chunks(conn, document_id, chunks, vectors)
 
 
 def _attachment_chunks(sf: ScannedFile) -> list[Chunk]:
@@ -152,9 +154,12 @@ def sync_all(settings: Settings, progress=None) -> SyncStats:
         try:
             # 跨进程互斥（CLI 与 Web 同时同步会互相等锁/唯一键冲突）；
             # 会话级 advisory lock 随连接断开自动释放
-            locked = conn.execute(
+            row = conn.execute(
                 "SELECT pg_try_advisory_lock(%s)", (ADVISORY_LOCK_KEY,)
-            ).fetchone()[0]
+            ).fetchone()
+            if row is None:
+                raise RuntimeError("Advisory lock query did not return a result")
+            locked = row[0]
             if not locked:
                 raise SyncBusyError("另一个 notefind 同步正在进行，本次已退出")
             _sync_locked(conn, settings, embedder, stats, progress)
@@ -192,9 +197,8 @@ def _sync_locked(
     # 2. 磁盘上已删除的文档 → 删除（cascade 清理 chunks）
     for file_path, row in db_state.items():
         if file_path not in disk_paths:
-            with conn.transaction():
-                with conn.cursor() as cur:
-                    cur.execute("DELETE FROM documents WHERE id = %s", (row["id"],))
+            with conn.transaction(), conn.cursor() as cur:
+                cur.execute("DELETE FROM documents WHERE id = %s", (row["id"],))
             stats.deleted += 1
 
     # 3. 逐文件增量处理
@@ -218,7 +222,7 @@ def _sync_locked(
                 with conn.cursor() as cur:
                     cur.execute(
                         "UPDATE documents SET mtime = %s WHERE id = %s",
-                        (datetime.fromtimestamp(sf.mtime, tz=timezone.utc), row["id"]),
+                        (datetime.fromtimestamp(sf.mtime, tz=UTC), row["id"]),
                     )
                 stats.skipped += 1
                 _report(progress, idx, total, sf, "skip(hash)")
@@ -272,8 +276,6 @@ def _sync_locked(
                     "UPDATE documents SET referenced_by = %s WHERE file_path = %s",
                     (ids, apath),
                 )
-
-    return stats
 
 
 def _report(progress, idx: int, total: int, sf: ScannedFile, action: str) -> None:
